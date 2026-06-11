@@ -1,0 +1,16 @@
+{
+  "name": "jira-ui-modifications-custom-ui",
+  "version": "1.1.33",
+  "main": "index.js",
+  "license": "MIT",
+  "private": true,
+  "devDependencies": {
+    "eslint": "^8.56.0",
+    "eslint-plugin-react-hooks": "^4.6.0"
+  },
+  "dependencies": {
+    "@forge/api": "7.1.4",
+    "@forge/llm": "^0.6.4",
+    "@forge/resolver": "^1.8.0"
+  }
+}

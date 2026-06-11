@@ -1,0 +1,16 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>UI Modifications</title>
+  </head>
+  <body>
+    <!--
+      Jira serves this index.html for the jira:uiModifications resource and
+      runs it in the UIM sandbox. The page itself renders nothing visible —
+      its only job is to load the bundled UIM script, which registers the
+      onInit/onChange handlers via @forge/jira-bridge.
+    -->
+    <script src="index.js"></script>
+  </body>
+</html>

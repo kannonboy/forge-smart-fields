@@ -1,0 +1,17 @@
+{
+  "name": "jira-ui-modifications-smart-fields-static",
+  "version": "2.0.0",
+  "private": true,
+  "description": "UI Modifications client bundle for the Smart Fields Forge app.",
+  "scripts": {
+    "build": "esbuild src/index.js --bundle --format=iife --target=es2019 --outfile=build/index.js --minify && cp public/index.html build/index.html",
+    "start": "esbuild src/index.js --bundle --format=iife --target=es2019 --outfile=build/index.js --watch"
+  },
+  "dependencies": {
+    "@forge/bridge": "^5.16.0",
+    "@forge/jira-bridge": "0.40.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
