@@ -120,21 +120,25 @@ const applyArrayField = (api, fieldId, items, reasoning) => {
 const nextFlagId = () => `smart-fields-${Date.now()}`;
 
 /**
- * Shows a Forge flag summarising the field updates that were just applied.
+ * Shows a Forge flag listing which fields Smart Fields updated.
  * A single consolidated flag is friendlier than one flag per field (flags
  * stack in the same group and would otherwise pile up).
  *
- * @param {string[]} changes - Human-readable descriptions, e.g.
- *                             ["Priority → High", "Components → Mobile, API"]
+ * @param {string[]} fields - Names of the fields that were updated, e.g.
+ *                            ["Priority", "Components", "Fix versions"]
  */
-const showUpdatesFlag = (changes) => {
-  if (!changes || changes.length === 0) return;
+const showUpdatesFlag = (fields) => {
+  if (!fields || fields.length === 0) return;
+
+  // A simple comma-delimited list of field names reads cleanly in the flag's
+  // plain-text description (which collapses newlines and has no rich format).
+  const summary = fields.join(', ');
 
   showFlag({
     id: nextFlagId(),
     title: 'Smart Fields updated your issue',
     type: 'success',
-    description: changes.join('\n'),
+    description: `Updated ${summary}.`,
     isAutoDismiss: true,
   });
 };
@@ -150,8 +154,8 @@ const applySuggestions = (api, suggestions) => {
     console.log('[smart-fields] LLM reasoning:', reasoning);
   }
 
-  // Accumulate human-readable descriptions of each applied change so we can
-  // show one consolidated flag at the end.
+  // Accumulate the names of the fields we updated so we can show one
+  // consolidated flag at the end (e.g. "Updated Priority, Fix versions.").
   const changes = [];
 
   // --- Priority (single object value) ---
@@ -164,19 +168,19 @@ const applySuggestions = (api, suggestions) => {
       // Description is isolated in its own try/catch so it can't break setValue.
       safeSetDescription(priorityField, reasoning);
       console.log(`[smart-fields] Set priority to: ${priority.name} (id: ${priority.id})`);
-      changes.push(`Priority → ${priority.name}`);
+      changes.push('Priority');
     }
   }
 
   // --- Components & Fix Versions (array values) ---
   const appliedComponents = applyArrayField(api, 'components', components, reasoning);
   if (appliedComponents.length > 0) {
-    changes.push(`Components → ${appliedComponents.join(', ')}`);
+    changes.push('Components');
   }
 
   const appliedFixVersions = applyArrayField(api, 'fixVersions', fixVersions, reasoning);
   if (appliedFixVersions.length > 0) {
-    changes.push(`Fix versions → ${appliedFixVersions.join(', ')}`);
+    changes.push('Fix versions');
   }
 
   // Surface a single flag describing all the updates we made.
