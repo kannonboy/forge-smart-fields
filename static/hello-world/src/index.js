@@ -29,6 +29,10 @@ const MIN_SUMMARY_LENGTH = 5;
 // the user is rapidly editing summary/description.
 const DEBOUNCE_MS = 800;
 
+// Prefix on every AI-set field description, so it's visually clear the value
+// was populated by Smart Fields rather than typed by the user.
+const AI_PREFIX = '✨ ';
+
 // ---------------------------------------------------------------------------
 // Backend bridge — calls the Forge resolver
 // ---------------------------------------------------------------------------
@@ -57,6 +61,30 @@ const fetchSuggestions = async (summary, description, projectKey) => {
 // ---------------------------------------------------------------------------
 
 /**
+ * Safely sets a field's description to the AI reasoning (prefixed with ✨).
+ *
+ * setDescription isn't supported on every field/view combination, and an
+ * unsupported call can throw. We isolate it in its own try/catch so it can
+ * NEVER break the setValue batch — the value update is what matters most; the
+ * description is a nice-to-have signal.
+ *
+ * @param {object} field     - The FieldAPI object from getFieldById.
+ * @param {string} reasoning - The LLM's reasoning text (may be undefined).
+ */
+const safeSetDescription = (field, reasoning) => {
+  if (!field || typeof field.setDescription !== 'function') return;
+  const text = reasoning
+    ? `${AI_PREFIX}${reasoning}`
+    : `${AI_PREFIX}Suggested by Smart Fields`;
+  try {
+    field.setDescription(text);
+  } catch (err) {
+    // Non-fatal — just log and carry on; the value was still set.
+    console.warn('[smart-fields] setDescription not applied:', err?.message ?? err);
+  }
+};
+
+/**
  * Applies an array-valued suggestion (components, fixVersions) to a field by id.
  *
  * The backend resolves each suggestion to its real { id, name } option, so we
@@ -65,20 +93,22 @@ const fetchSuggestions = async (summary, description, projectKey) => {
  * fields, which previously caused every suggestion to be dropped.
  *
  * @param {Array<{id: string, name: string}>} items - Resolved options from the backend.
+ * @param {string} reasoning - LLM reasoning, set as the field description (✨).
  * @returns {string[]} The display names that were actually applied (empty if none).
  */
-const applyArrayField = (api, fieldId, items) => {
+const applyArrayField = (api, fieldId, items, reasoning) => {
   if (!Array.isArray(items) || items.length === 0) return [];
 
   const field = api.getFieldById(fieldId);
   if (!field) return [];
 
-  // NOTE: We intentionally only call setValue here. setDescription is not
-  // reliably supported for these fields on the Global Issue Create view, and
-  // including it in the change batch causes Jira to reject the *entire* apply
-  // ("We encountered an error while applying UI modifications to this form.").
-  // The AI signal is surfaced via the success flag instead.
-  field.setValue(items.map(v => ({ id: v.id })));
+  // NOTE: components / fixVersions expect setValue(ids: string[]) — an array of
+  // bare string ids, NOT an array of { id } objects. Passing objects makes Jira
+  // reject the entire apply batch ("We encountered an error while applying UI
+  // modifications to this form."). The AI signal is surfaced via the flag.
+  field.setValue(items.map(v => String(v.id)));
+  // Description is isolated in its own try/catch so it can't break setValue.
+  safeSetDescription(field, reasoning);
   console.log(`[smart-fields] Set ${fieldId} to:`, items.map(v => v.name));
   return items.map(v => v.name);
 };
@@ -129,19 +159,22 @@ const applySuggestions = (api, suggestions) => {
   if (priority?.id) {
     const priorityField = api.getFieldById('priority');
     if (priorityField) {
-      priorityField.setValue({ id: priority.id });
+      // priority expects setValue(id: string) — a bare string id, not an object.
+      priorityField.setValue(String(priority.id));
+      // Description is isolated in its own try/catch so it can't break setValue.
+      safeSetDescription(priorityField, reasoning);
       console.log(`[smart-fields] Set priority to: ${priority.name} (id: ${priority.id})`);
       changes.push(`Priority → ${priority.name}`);
     }
   }
 
   // --- Components & Fix Versions (array values) ---
-  const appliedComponents = applyArrayField(api, 'components', components);
+  const appliedComponents = applyArrayField(api, 'components', components, reasoning);
   if (appliedComponents.length > 0) {
     changes.push(`Components → ${appliedComponents.join(', ')}`);
   }
 
-  const appliedFixVersions = applyArrayField(api, 'fixVersions', fixVersions);
+  const appliedFixVersions = applyArrayField(api, 'fixVersions', fixVersions, reasoning);
   if (appliedFixVersions.length > 0) {
     changes.push(`Fix versions → ${appliedFixVersions.join(', ')}`);
   }
