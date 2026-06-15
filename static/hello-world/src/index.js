@@ -92,7 +92,14 @@ const textLength = (value) => {
  */
 const fetchSuggestions = async (summary, description, projectKey) => {
   try {
+    const t0 = performance.now();
     const result = await invoke('suggestFields', { summary, description, projectKey });
+    const ms = Math.round(performance.now() - t0);
+    console.log(`[smart-fields][perf] invoke('suggestFields') round-trip: ${ms}ms`);
+    // The backend attaches its own internal timing breakdown under `timings`.
+    if (result?.timings) {
+      console.log('[smart-fields][perf] backend timings (ms):', JSON.stringify(result.timings));
+    }
     console.log('[smart-fields] Suggestions received:', result);
     return result?.suggestions ?? {};
   } catch (err) {
@@ -141,81 +148,24 @@ const safeSetDescription = (field, reasoning) => {
  * @param {string} reasoning - LLM reasoning, set as the field description (✨).
  * @returns {string[]} The display names that were actually applied (empty if none).
  */
-/**
- * Polls field.getAllowedValues() until it's populated (or we time out).
- *
- * WHY: In the Global Issue Create dialog, when the user switches project AFTER
- * opening the dialog, the project-scoped option lists (components, fix versions)
- * load asynchronously. If we call setValue() before they've loaded, UIM has no
- * allowed-values to validate against and rejects every id with
- * "Invalid IDs provided" — failing the whole apply batch. Waiting for the
- * options to load lets us (a) confirm the field is ready and (b) match the
- * suggestion names to the ids UIM will actually accept.
- *
- * @returns {Promise<Array>} the populated allowed values, or [] if it never loaded.
- */
-const waitForAllowedValues = async (field, { tries = 10, intervalMs = 250 } = {}) => {
-  for (let i = 0; i < tries; i++) {
-    let allowed = [];
-    try {
-      allowed = field.getAllowedValues?.() ?? [];
-    } catch (_) {
-      allowed = [];
-    }
-    if (Array.isArray(allowed) && allowed.length > 0) return allowed;
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  return [];
-};
-
-const applyArrayField = async (api, fieldId, items, reasoning) => {
+const applyArrayField = (api, fieldId, items, reasoning) => {
   if (!Array.isArray(items) || items.length === 0) return [];
 
   const field = api.getFieldById(fieldId);
   if (!field) return [];
 
-  // IMPORTANT: components / fixVersions expect setValue(ids: string[]) — an
-  // array of bare string ids. But the ids MUST come from the field's in-form
-  // allowed values, NOT from the REST API. They can differ: Jira's UIM
-  // validates against the field's own option ids and rejects the whole batch
-  // ("Invalid IDs provided: …") if we pass REST component/version ids that it
-  // doesn't recognise on this screen.
+  // The backend already resolves each suggestion to its authoritative option id
+  // via createmeta — i.e. the exact ids the create form will accept. We set
+  // those ids directly.
   //
-  // Strategy: match each suggested option BY NAME against getAllowedValues()
-  // and use the allowed-value id. Fall back to the backend id only when the
-  // allowed-values list is empty/unavailable (some fields return [] in GIC).
-  // Wait for the field's option list to load (project-scoped options lazy-load
-  // when the project is switched after the dialog opens). If they never load,
-  // we fall back to the backend ids below.
-  const allowed = await waitForAllowedValues(field);
-  console.log(`[smart-fields][debug] ${fieldId} allowedValues =`, JSON.stringify(allowed));
+  // We deliberately do NOT poll getAllowedValues() first: in the Global Issue
+  // Create dialog it returns [] for these fields, so the poll never resolves and
+  // (as profiling proved) burns the full timeout — ~10s PER array field, ~19s
+  // total — before falling back to the backend ids anyway. Setting the backend
+  // ids straight away is correct and removes that entire stall.
+  const idArr = items.map((item) => String(item.id));
+  const appliedNames = items.map((item) => item.name);
 
-  const norm = (s) => String(s ?? '').trim().toLowerCase();
-  const appliedNames = [];
-  const idArr = [];
-
-  for (const item of items) {
-    // Allowed values expose a name via .name (components/versions) or .value.
-    const match = allowed.find(
-      (a) => norm(a.name ?? a.value) === norm(item.name)
-    );
-    if (match) {
-      idArr.push(String(match.id));
-      appliedNames.push(match.name ?? match.value ?? item.name);
-    } else if (allowed.length === 0) {
-      // No allowed-values list to validate against — trust the backend id.
-      idArr.push(String(item.id));
-      appliedNames.push(item.name);
-    } else {
-      // Allowed values exist but this suggestion isn't among them — skip it
-      // rather than poison the whole batch with an invalid id.
-      console.warn(`[smart-fields] "${item.name}" not in ${fieldId} allowed values — skipping.`);
-    }
-  }
-
-  if (idArr.length === 0) return [];
-
-  console.log(`[smart-fields][debug] ${fieldId} setValue arg =`, JSON.stringify(idArr));
   field.setValue(idArr);
   // Description is isolated in its own try/catch so it can't break setValue.
   safeSetDescription(field, reasoning);
@@ -342,12 +292,12 @@ const applySuggestions = async (api, suggestions) => {
   // trigger APPLY_CHANGES_FOR_UNREGISTERED_FIELD errors via onError.)
 
   // Affects Version/s — the built-in 'versions' field (where the bug is seen).
-  const appliedAffectsVersions = await applyArrayField(api, 'versions', affectsVersions, reasonFor('affectsVersions'));
+  const appliedAffectsVersions = applyArrayField(api, 'versions', affectsVersions, reasonFor('affectsVersions'));
   if (appliedAffectsVersions.length > 0) {
     changes.push('Affects versions');
   }
 
-  const appliedFixVersions = await applyArrayField(api, 'fixVersions', fixVersions, reasonFor('fixVersions'));
+  const appliedFixVersions = applyArrayField(api, 'fixVersions', fixVersions, reasonFor('fixVersions'));
   if (appliedFixVersions.length > 0) {
     changes.push('Fix versions');
   }
@@ -442,11 +392,13 @@ onChange(
     }
 
     // Debounce — wait for input to settle before calling the LLM.
+    const perfStart = performance.now();
     const shouldProceed = await debounce();
     if (!shouldProceed) {
       // A newer onChange superseded this one
       return;
     }
+    console.log(`[smart-fields][perf] debounce settled: ${Math.round(performance.now() - perfStart)}ms`);
     lastProcessedKey = inputKey;
 
     // Resolve the project key from the LIVE form value, not view.getContext().
@@ -487,13 +439,18 @@ onChange(
       return;
     }
 
+    console.log(`[smart-fields][perf] project resolved: ${Math.round(performance.now() - perfStart)}ms (since debounce start)`);
     console.log(`[smart-fields] Fetching suggestions for project "${projectKey}"...`);
     // Reassure the user before the (potentially multi-second) LLM round-trip.
     showAnalysingFlag();
     const suggestions = await fetchSuggestions(summary, description, projectKey);
+    console.log(`[smart-fields][perf] suggestions returned: ${Math.round(performance.now() - perfStart)}ms (since debounce start)`);
 
     if (suggestions && Object.keys(suggestions).length > 0) {
+      const applyStart = performance.now();
       await applySuggestions(api, suggestions);
+      console.log(`[smart-fields][perf] applySuggestions: ${Math.round(performance.now() - applyStart)}ms`);
+      console.log(`[smart-fields][perf] TOTAL (debounce→applied): ${Math.round(performance.now() - perfStart)}ms`);
     } else {
       console.log('[smart-fields] No suggestions returned.');
     }

@@ -218,6 +218,7 @@ const fetchCreateMetaOptions = async (projectKey) => {
 };
 
 const fetchFieldOptions = async (projectKey) => {
+  const tMeta = Date.now();
   const [metaOptions, prioritiesRes] = await Promise.all([
     fetchCreateMetaOptions(projectKey),
     api.asUser().requestJira(
@@ -225,6 +226,7 @@ const fetchFieldOptions = async (projectKey) => {
       { headers: { Accept: 'application/json' } }
     )
   ]);
+  console.log(`[smart-fields][perf] createmeta+priorities: ${Date.now() - tMeta}ms`);
 
   // Components & versions come from createmeta (the ids the create form accepts).
   const components = metaOptions.components;
@@ -233,10 +235,12 @@ const fetchFieldOptions = async (projectKey) => {
   const priorities = prioritiesRes.ok ? await prioritiesRes.json() : [];
 
   // Fetch single-select custom field options in parallel, keyed by field key.
+  const tCustom = Date.now();
   const customEntries = await Promise.all(
     CUSTOM_FIELDS.map(async (f) => [f.key, await fetchCustomFieldOptions(f.id)])
   );
   const custom = Object.fromEntries(customEntries);
+  console.log(`[smart-fields][perf] custom field options (${CUSTOM_FIELDS.length} fields): ${Date.now() - tCustom}ms`);
 
   // Keep full { id, name } objects so we can resolve the LLM's chosen names
   // back to ids server-side. The UIM client can't rely on getAllowedValues()
@@ -388,8 +392,13 @@ resolver.define('suggestFields', async ({ payload }) => {
   // a plain string, but guard the type anyway.
   const hasSummary = !!(typeof summary === 'string' && summary.trim().length >= MIN_SUMMARY_LENGTH);
 
+  // --- profiling ---
+  const tResolverStart = Date.now();
+
   // Step 1: Fetch field options from Jira (full { id, name } objects)
+  const tOptionsStart = Date.now();
   const { fixVersions, affectsVersions, priorities, custom } = await fetchFieldOptions(projectKey);
+  const optionsMs = Date.now() - tOptionsStart;
 
   // Step 2: Build the prompt and call the LLM
   const { systemPrompt, userPrompt } = buildPrompt({
@@ -397,6 +406,8 @@ resolver.define('suggestFields', async ({ payload }) => {
   });
 
   let suggestions = {};
+  let llmMs = 0;
+  const tLlmStart = Date.now();
   try {
     const response = await chat({
       model: LLM_MODEL,
@@ -414,7 +425,9 @@ resolver.define('suggestFields', async ({ payload }) => {
       : message;
 
     suggestions = parseLlmJson(rawText);
+    llmMs = Date.now() - tLlmStart;
   } catch (err) {
+    llmMs = Date.now() - tLlmStart;
     // Log only the error message — avoid dumping user content into Forge logs.
     console.error('[smart-fields] LLM call or JSON parse failed:', err?.message ?? err);
     return { suggestions: {}, error: 'LLM suggestion failed' };
@@ -467,7 +480,12 @@ resolver.define('suggestFields', async ({ payload }) => {
   }
   resolved.custom = customResolved;
 
-  return { suggestions: resolved };
+  // --- profiling summary ---
+  const totalMs = Date.now() - tResolverStart;
+  const timings = { optionsMs, llmMs, resolveMs: totalMs - optionsMs - llmMs, totalMs };
+  console.log('[smart-fields][perf] resolver timings (ms):', JSON.stringify(timings));
+
+  return { suggestions: resolved, timings };
 });
 
 /**
