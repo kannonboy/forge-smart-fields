@@ -255,6 +255,11 @@ const buildPrompt = ({ summary, description, components, fixVersions, priorities
   // JSON shape lines for the custom fields, keyed by field key.
   const customShape = CUSTOM_FIELDS.map(f => `  "${f.key}": "Option Name or null"`).join(',\n');
 
+  // Per-field reason shape: one short sentence explaining THAT field's choice.
+  const reasonShape = ['priority', 'components', 'fixVersions', ...CUSTOM_FIELDS.map(f => f.key)]
+    .map(k => `    "${k}": "Why this value fits, specific to this field"`)
+    .join(',\n');
+
   const systemPrompt = `You are a Jira issue triage assistant for an e-commerce
 platform. Your job is to suggest appropriate field values for a new Jira issue
 based on its summary and (when present) description.
@@ -288,8 +293,17 @@ Respond with a JSON object in this exact shape:
   "fixVersions": ["Version Name"],
   "priority": "Priority Name",
 ${customShape},
-  "reasoning": "One sentence explaining your choices, citing the stack trace if one was provided."
+  "reasons": {
+${reasonShape}
+  },
+  "reasoning": "One sentence overall summary, citing the stack trace if one was provided."
 }
+
+For "reasons", give a SHORT, field-SPECIFIC justification for each field you set
+(one concise sentence each, distinct per field — do not repeat the same sentence).
+Only include a reason for a field you actually set a value for; omit or use null
+for fields you leave empty. If a stack trace is present, cite the specific class,
+package, or error that drove THAT field's value.
 
 Only include field values that actually appear in the lists above. If no
 options match the issue context, return empty arrays or null.`;
@@ -358,10 +372,24 @@ resolver.define('suggestFields', async ({ payload }) => {
   // objects. The UIM frontend sets values by id (getAllowedValues() is empty in
   // the Global Issue Create dialog), so we must hand it the ids here. Any name
   // the LLM returns that doesn't match a real option is dropped.
+  // Per-field reasons (object keyed by field key). Fall back to {} if the LLM
+  // didn't return them, so the frontend can safely look up by key.
+  const reasons = (suggestions.reasons && typeof suggestions.reasons === 'object')
+    ? suggestions.reasons
+    : {};
+
   const resolved = {
     priority: resolveOne(priorities, suggestions.priority),
     components: resolveMany(components, suggestions.components),
     fixVersions: resolveMany(fixVersions, suggestions.fixVersions),
+    // Per-field reasons keyed by built-in field id, so the frontend can set
+    // each field's ✨ description to its own specific justification.
+    reasons: {
+      priority: reasons.priority,
+      components: reasons.components,
+      fixVersions: reasons.fixVersions
+    },
+    // Overall one-liner kept for the console log / fallback.
     reasoning: suggestions.reasoning
   };
 
@@ -372,7 +400,13 @@ resolver.define('suggestFields', async ({ payload }) => {
   for (const f of CUSTOM_FIELDS) {
     const option = resolveOne(custom?.[f.key] ?? [], suggestions[f.key]);
     if (option) {
-      customResolved[f.id] = { id: option.id, name: option.name, label: f.label };
+      customResolved[f.id] = {
+        id: option.id,
+        name: option.name,
+        label: f.label,
+        // This field's own specific reason (falls back on the frontend).
+        reason: reasons[f.key]
+      };
     }
   }
   resolved.custom = customResolved;

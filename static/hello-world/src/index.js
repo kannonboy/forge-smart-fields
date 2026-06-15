@@ -256,28 +256,32 @@ const showUpdatesFlag = (fields) => {
  * surfaces a flag describing exactly what was changed.
  */
 const applySuggestions = async (api, suggestions) => {
-  const { components, fixVersions, priority, custom, reasoning } = suggestions;
+  const { components, fixVersions, priority, custom, reasoning, reasons } = suggestions;
 
   if (reasoning) {
     console.log('[smart-fields] LLM reasoning:', reasoning);
   }
+
+  // Pick the most specific reason available for a given field: its own per-field
+  // reason if the LLM provided one, otherwise the overall summary reasoning.
+  const reasonFor = (key) => (reasons && reasons[key]) || reasoning;
 
   // Accumulate the names of the fields we updated so we can show one
   // consolidated flag at the end (e.g. "Updated Priority, Fix versions.").
   const changes = [];
 
   // --- Priority (single-select) ---
-  if (applySingleSelect(api, 'priority', priority, reasoning)) {
+  if (applySingleSelect(api, 'priority', priority, reasonFor('priority'))) {
     changes.push('Priority');
   }
 
   // --- Components & Fix Versions (array values) ---
-  const appliedComponents = await applyArrayField(api, 'components', components, reasoning);
+  const appliedComponents = await applyArrayField(api, 'components', components, reasonFor('components'));
   if (appliedComponents.length > 0) {
     changes.push('Components');
   }
 
-  const appliedFixVersions = await applyArrayField(api, 'fixVersions', fixVersions, reasoning);
+  const appliedFixVersions = await applyArrayField(api, 'fixVersions', fixVersions, reasonFor('fixVersions'));
   if (appliedFixVersions.length > 0) {
     changes.push('Fix versions');
   }
@@ -289,8 +293,9 @@ const applySuggestions = async (api, suggestions) => {
     for (const fieldId of Object.keys(custom)) {
       const option = custom[fieldId];
       // allowDescription=false: setDescription on custom select fields can
-      // break the GIC apply batch. We still set the value (the important part).
-      if (applySingleSelect(api, fieldId, option, reasoning, false)) {
+      // break the GIC apply batch. We still set the value (the important part)
+      // and pass the field-specific reason through for completeness/forward-compat.
+      if (applySingleSelect(api, fieldId, option, option.reason ?? reasoning, false)) {
         changes.push(option.label ?? fieldId);
       }
     }
