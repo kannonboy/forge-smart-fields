@@ -292,10 +292,12 @@ const applySuggestions = async (api, suggestions) => {
   if (custom && typeof custom === 'object') {
     for (const fieldId of Object.keys(custom)) {
       const option = custom[fieldId];
-      // allowDescription=false: setDescription on custom select fields can
-      // break the GIC apply batch. We still set the value (the important part)
-      // and pass the field-specific reason through for completeness/forward-compat.
-      if (applySingleSelect(api, fieldId, option, option.reason ?? reasoning, false)) {
+      // setDescription is a Common FieldAPI method supported on custom single
+      // selects too (per the UIM bridge docs). The earlier batch failures were
+      // actually caused by invalid component ids (stale project) failing the
+      // whole batch — now fixed — so we can safely set the ✨ per-field reason
+      // as the custom field's description.
+      if (applySingleSelect(api, fieldId, option, option.reason ?? reasoning, true)) {
         changes.push(option.label ?? fieldId);
       }
     }
