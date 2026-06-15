@@ -22,6 +22,17 @@ const MIN_SUMMARY_LENGTH = 5;
 // Swap to 'claude-sonnet-4-5-20250929' for better quality at higher cost.
 const LLM_MODEL = 'claude-haiku-4-5-20251001';
 
+// Single-select custom fields this app suggests values for, keyed by the label
+// the LLM sees. The `id` is the Jira customfield id used both to read options
+// (GET /field/{id}/context/{contextId}/option) and to set the value in the UIM
+// frontend. To reuse this demo on another site, update these ids to match the
+// custom fields created there (see the keynote setup notes).
+const CUSTOM_FIELDS = [
+  { key: 'service',   label: 'Service',    id: 'customfield_10804' },
+  { key: 'subsystem', label: 'Sub-system', id: 'customfield_10805' },
+  { key: 'team',      label: 'Team',       id: 'customfield_10806' }
+];
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -87,25 +98,131 @@ const parseLlmJson = (rawText) => {
  * crashing the whole request — the LLM will simply have fewer options to
  * choose from for that field.
  */
+/**
+ * Fetches the active option values for a single-select custom field.
+ *
+ * Two-step: (1) resolve the field's first context id, (2) list that context's
+ * options. Returns an array of { id, value } (the option `id` is what UIM's
+ * setValue() expects for a single-select custom field). Returns [] on any
+ * failure so one bad field can't break the whole suggestion request.
+ */
+const fetchCustomFieldOptions = async (fieldId) => {
+  try {
+    const ctxRes = await api.asUser().requestJira(
+      route`/rest/api/3/field/${fieldId}/context`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (!ctxRes.ok) return [];
+    const ctxBody = await ctxRes.json();
+    const contextId = ctxBody.values?.[0]?.id;
+    if (!contextId) return [];
+
+    const optRes = await api.asUser().requestJira(
+      route`/rest/api/3/field/${fieldId}/context/${contextId}/option`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (!optRes.ok) return [];
+    const optBody = await optRes.json();
+    // Normalise to { id, name } so it shares the resolver helpers with the
+    // built-in fields (single-select options use `value`, not `name`).
+    return (optBody.values ?? [])
+      .filter(o => !o.disabled)
+      .map(o => ({ id: o.id, name: o.value }));
+  } catch (err) {
+    console.error(`[smart-fields] Failed to fetch options for ${fieldId}:`, err?.message ?? err);
+    return [];
+  }
+};
+
+/**
+ * Fetches components & fixVersions options from the issue CREATE METADATA, not
+ * from /project/{key}/components or /versions.
+ *
+ * WHY THIS MATTERS (hard-won): the create screen's `components` field can be
+ * bound to a different option set than the project's REST component list. We
+ * observed a project whose /project/{key}/components returned ids {10161,10162}
+ * while the create form only accepted a completely different id set (surfaced
+ * by createmeta's allowedValues). Passing the REST ids to UIM's setValue() made
+ * Jira reject the whole batch with "Invalid IDs provided". createmeta is the
+ * authoritative source for the ids the create form will actually accept, so we
+ * resolve components/versions from there.
+ *
+ * We merge allowedValues across all the project's create-enabled issue types so
+ * the suggestion works regardless of which issue type the user picks.
+ *
+ * Returns { components: [{id,name}], versions: [{id,name}] } (de-duplicated).
+ */
+const fetchCreateMetaOptions = async (projectKey) => {
+  const dedupe = (arr) => {
+    const seen = new Set();
+    const out = [];
+    for (const o of arr) {
+      if (o && o.id != null && !seen.has(o.id)) {
+        seen.add(o.id);
+        out.push(o);
+      }
+    }
+    return out;
+  };
+
+  try {
+    // 1. List the project's issue types.
+    const itRes = await api.asUser().requestJira(
+      route`/rest/api/3/issue/createmeta/${projectKey}/issuetypes`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (!itRes.ok) return { components: [], versions: [] };
+    const itBody = await itRes.json();
+    const issueTypes = itBody.issueTypes ?? itBody.values ?? [];
+
+    // 2. For each issue type, pull its create fields and collect the
+    //    components / fixVersions allowedValues.
+    const allComponents = [];
+    const allVersions = [];
+    await Promise.all(issueTypes.map(async (it) => {
+      const fRes = await api.asUser().requestJira(
+        route`/rest/api/3/issue/createmeta/${projectKey}/issuetypes/${it.id}`,
+        { headers: { Accept: 'application/json' } }
+      );
+      if (!fRes.ok) return;
+      const fBody = await fRes.json();
+      const fields = fBody.fields ?? fBody.values ?? [];
+      for (const f of fields) {
+        const fid = f.fieldId ?? f.key;
+        if (fid === 'components') {
+          for (const a of (f.allowedValues ?? [])) allComponents.push({ id: a.id, name: a.name });
+        } else if (fid === 'fixVersions') {
+          for (const a of (f.allowedValues ?? [])) allVersions.push({ id: a.id, name: a.name });
+        }
+      }
+    }));
+
+    return { components: dedupe(allComponents), versions: dedupe(allVersions) };
+  } catch (err) {
+    console.error('[smart-fields] createmeta options fetch failed:', err?.message ?? err);
+    return { components: [], versions: [] };
+  }
+};
+
 const fetchFieldOptions = async (projectKey) => {
-  const [componentsRes, versionsRes, prioritiesRes] = await Promise.all([
-    api.asUser().requestJira(
-      route`/rest/api/3/project/${projectKey}/components`,
-      { headers: { Accept: 'application/json' } }
-    ),
-    api.asUser().requestJira(
-      route`/rest/api/3/project/${projectKey}/versions`,
-      { headers: { Accept: 'application/json' } }
-    ),
+  const [metaOptions, prioritiesRes] = await Promise.all([
+    fetchCreateMetaOptions(projectKey),
     api.asUser().requestJira(
       route`/rest/api/3/priority`,
       { headers: { Accept: 'application/json' } }
     )
   ]);
 
-  const components = componentsRes.ok ? await componentsRes.json() : [];
-  const versions   = versionsRes.ok   ? await versionsRes.json()   : [];
+  // Components & versions come from createmeta (the ids the create form accepts).
+  const components = metaOptions.components;
+  const versions   = metaOptions.versions;
   const priorities = prioritiesRes.ok ? await prioritiesRes.json() : [];
+
+  // Fetch single-select custom field options in parallel, keyed by field key.
+  const customEntries = await Promise.all(
+    CUSTOM_FIELDS.map(async (f) => [f.key, await fetchCustomFieldOptions(f.id)])
+  );
+  const custom = Object.fromEntries(customEntries);
 
   // Keep full { id, name } objects so we can resolve the LLM's chosen names
   // back to ids server-side. The UIM client can't rely on getAllowedValues()
@@ -113,24 +230,43 @@ const fetchFieldOptions = async (projectKey) => {
   // so the backend must hand the frontend the ids to set directly.
   return {
     components: components.map(c => ({ id: c.id, name: c.name })),
-    // Filter out archived versions — we don't want to suggest them
-    fixVersions: versions.filter(v => !v.archived).map(v => ({ id: v.id, name: v.name })),
-    priorities: priorities.map(p => ({ id: p.id, name: p.name }))
+    // createmeta already excludes archived/released-as-unavailable versions.
+    fixVersions: versions.map(v => ({ id: v.id, name: v.name })),
+    priorities: priorities.map(p => ({ id: p.id, name: p.name })),
+    // Custom single-select fields: { service: [{id,name}], subsystem: [...], team: [...] }
+    custom
   };
 };
 
 /**
  * Builds the LLM prompt. Kept as a pure function for testability.
  */
-const buildPrompt = ({ summary, description, components, fixVersions, priorities }) => {
+const buildPrompt = ({ summary, description, components, fixVersions, priorities, custom }) => {
   const componentNames = components.map(c => c.name);
   const versionNames   = fixVersions.map(v => v.name);
   const priorityNames  = priorities.map(p => p.name);
 
-  const systemPrompt = `You are a Jira issue triage assistant. Your job is to
-suggest appropriate field values for a new Jira issue based on its summary and
-description. You must respond with a single, valid JSON object and nothing else.
-Do not include markdown code fences or any explanation outside the JSON.`;
+  // Render each custom single-select field's allowed values as its own line.
+  const customLines = CUSTOM_FIELDS.map((f) => {
+    const names = (custom?.[f.key] ?? []).map(o => o.name);
+    return `${f.label} (pick exactly 1, or null): ${names.length > 0 ? names.join(', ') : 'none available'}`;
+  }).join('\n');
+
+  // JSON shape lines for the custom fields, keyed by field key.
+  const customShape = CUSTOM_FIELDS.map(f => `  "${f.key}": "Option Name or null"`).join(',\n');
+
+  const systemPrompt = `You are a Jira issue triage assistant for an e-commerce
+platform. Your job is to suggest appropriate field values for a new Jira issue
+based on its summary and (when present) description.
+
+The description often contains a stack trace or error log. When it does, weigh
+it HEAVILY — class names, packages, file paths, and error messages are strong
+signals for which Service, Sub-system, and Team own the problem, and for how
+severe it is. The summary alone gives a first approximation; the stack trace
+should let you pin the fields down with much higher confidence.
+
+You must respond with a single, valid JSON object and nothing else. Do not
+include markdown code fences or any explanation outside the JSON.`;
 
   const userPrompt = `Based on the following issue details, suggest the most
 appropriate values for the available Jira fields listed below.
@@ -144,13 +280,15 @@ empty, return an empty array or null for that field):
 Components (pick 0-3 most relevant): ${componentNames.length > 0 ? componentNames.join(', ') : 'none available'}
 Fix Versions (pick 0-2 most relevant): ${versionNames.length > 0 ? versionNames.join(', ') : 'none available'}
 Priority (pick exactly 1): ${priorityNames.length > 0 ? priorityNames.join(', ') : 'none available'}
+${customLines}
 
 Respond with a JSON object in this exact shape:
 {
   "components": ["Component Name"],
   "fixVersions": ["Version Name"],
   "priority": "Priority Name",
-  "reasoning": "One sentence explaining your choices."
+${customShape},
+  "reasoning": "One sentence explaining your choices, citing the stack trace if one was provided."
 }
 
 Only include field values that actually appear in the lists above. If no
@@ -185,11 +323,11 @@ resolver.define('suggestFields', async ({ payload }) => {
   }
 
   // Step 1: Fetch field options from Jira (full { id, name } objects)
-  const { components, fixVersions, priorities } = await fetchFieldOptions(projectKey);
+  const { components, fixVersions, priorities, custom } = await fetchFieldOptions(projectKey);
 
   // Step 2: Build the prompt and call the LLM
   const { systemPrompt, userPrompt } = buildPrompt({
-    summary, description, components, fixVersions, priorities
+    summary, description, components, fixVersions, priorities, custom
   });
 
   let suggestions = {};
@@ -226,6 +364,18 @@ resolver.define('suggestFields', async ({ payload }) => {
     fixVersions: resolveMany(fixVersions, suggestions.fixVersions),
     reasoning: suggestions.reasoning
   };
+
+  // Resolve each custom single-select field's chosen name to an option, keyed
+  // by its customfield id so the frontend can setValue() directly. Only fields
+  // the LLM actually matched to a real option are included.
+  const customResolved = {};
+  for (const f of CUSTOM_FIELDS) {
+    const option = resolveOne(custom?.[f.key] ?? [], suggestions[f.key]);
+    if (option) {
+      customResolved[f.id] = { id: option.id, name: option.name, label: f.label };
+    }
+  }
+  resolved.custom = customResolved;
 
   return { suggestions: resolved };
 });

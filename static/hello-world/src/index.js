@@ -15,11 +15,26 @@
 import { invoke, view, showFlag } from '@forge/bridge';
 import { uiModificationsApi } from '@forge/jira-bridge';
 
-const { onInit, onChange } = uiModificationsApi;
+const { onInit, onChange, onError } = uiModificationsApi;
+
+// Single-select custom fields we modify, keyed by their Jira customfield id.
+// The backend returns resolved options under suggestions.custom[<id>]. These
+// ids must match the fields created on the site (see backend CUSTOM_FIELDS).
+// A UIM script can ONLY modify fields it registers (see REGISTERED_FIELDS),
+// so every id here must also appear in that list.
+const CUSTOM_FIELD_IDS = [
+  'customfield_10804', // Service
+  'customfield_10805', // Sub-system
+  'customfield_10806', // Team
+];
 
 // Fields we modify in response to LLM suggestions. Listed once and reused so
-// the onInit/onChange "registered fields" callbacks stay in sync.
-const REGISTERED_FIELDS = ['priority', 'components', 'fixVersions'];
+// the onInit/onChange "registered fields" callbacks stay in sync. Custom fields
+// must be registered here too, or setValue() on them is silently ignored.
+// 'project' is included so we can read the currently-selected project via
+// getFieldById('project').getValue() inside onChange (the user can switch
+// projects in the GIC dialog after it opens).
+const REGISTERED_FIELDS = ['project', 'priority', 'components', 'fixVersions', ...CUSTOM_FIELD_IDS];
 
 // Minimum summary length before we bother calling the LLM. Kept in one place
 // so it doesn't drift between client and server checks.
@@ -96,21 +111,114 @@ const safeSetDescription = (field, reasoning) => {
  * @param {string} reasoning - LLM reasoning, set as the field description (✨).
  * @returns {string[]} The display names that were actually applied (empty if none).
  */
-const applyArrayField = (api, fieldId, items, reasoning) => {
+/**
+ * Polls field.getAllowedValues() until it's populated (or we time out).
+ *
+ * WHY: In the Global Issue Create dialog, when the user switches project AFTER
+ * opening the dialog, the project-scoped option lists (components, fix versions)
+ * load asynchronously. If we call setValue() before they've loaded, UIM has no
+ * allowed-values to validate against and rejects every id with
+ * "Invalid IDs provided" — failing the whole apply batch. Waiting for the
+ * options to load lets us (a) confirm the field is ready and (b) match the
+ * suggestion names to the ids UIM will actually accept.
+ *
+ * @returns {Promise<Array>} the populated allowed values, or [] if it never loaded.
+ */
+const waitForAllowedValues = async (field, { tries = 10, intervalMs = 250 } = {}) => {
+  for (let i = 0; i < tries; i++) {
+    let allowed = [];
+    try {
+      allowed = field.getAllowedValues?.() ?? [];
+    } catch (_) {
+      allowed = [];
+    }
+    if (Array.isArray(allowed) && allowed.length > 0) return allowed;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return [];
+};
+
+const applyArrayField = async (api, fieldId, items, reasoning) => {
   if (!Array.isArray(items) || items.length === 0) return [];
 
   const field = api.getFieldById(fieldId);
   if (!field) return [];
 
-  // NOTE: components / fixVersions expect setValue(ids: string[]) — an array of
-  // bare string ids, NOT an array of { id } objects. Passing objects makes Jira
-  // reject the entire apply batch ("We encountered an error while applying UI
-  // modifications to this form."). The AI signal is surfaced via the flag.
-  field.setValue(items.map(v => String(v.id)));
+  // IMPORTANT: components / fixVersions expect setValue(ids: string[]) — an
+  // array of bare string ids. But the ids MUST come from the field's in-form
+  // allowed values, NOT from the REST API. They can differ: Jira's UIM
+  // validates against the field's own option ids and rejects the whole batch
+  // ("Invalid IDs provided: …") if we pass REST component/version ids that it
+  // doesn't recognise on this screen.
+  //
+  // Strategy: match each suggested option BY NAME against getAllowedValues()
+  // and use the allowed-value id. Fall back to the backend id only when the
+  // allowed-values list is empty/unavailable (some fields return [] in GIC).
+  // Wait for the field's option list to load (project-scoped options lazy-load
+  // when the project is switched after the dialog opens). If they never load,
+  // we fall back to the backend ids below.
+  const allowed = await waitForAllowedValues(field);
+  console.log(`[smart-fields][debug] ${fieldId} allowedValues =`, JSON.stringify(allowed));
+
+  const norm = (s) => String(s ?? '').trim().toLowerCase();
+  const appliedNames = [];
+  const idArr = [];
+
+  for (const item of items) {
+    // Allowed values expose a name via .name (components/versions) or .value.
+    const match = allowed.find(
+      (a) => norm(a.name ?? a.value) === norm(item.name)
+    );
+    if (match) {
+      idArr.push(String(match.id));
+      appliedNames.push(match.name ?? match.value ?? item.name);
+    } else if (allowed.length === 0) {
+      // No allowed-values list to validate against — trust the backend id.
+      idArr.push(String(item.id));
+      appliedNames.push(item.name);
+    } else {
+      // Allowed values exist but this suggestion isn't among them — skip it
+      // rather than poison the whole batch with an invalid id.
+      console.warn(`[smart-fields] "${item.name}" not in ${fieldId} allowed values — skipping.`);
+    }
+  }
+
+  if (idArr.length === 0) return [];
+
+  console.log(`[smart-fields][debug] ${fieldId} setValue arg =`, JSON.stringify(idArr));
+  field.setValue(idArr);
   // Description is isolated in its own try/catch so it can't break setValue.
   safeSetDescription(field, reasoning);
-  console.log(`[smart-fields] Set ${fieldId} to:`, items.map(v => v.name));
-  return items.map(v => v.name);
+  console.log(`[smart-fields] Set ${fieldId} to:`, appliedNames);
+  return appliedNames;
+};
+
+/**
+ * Applies a single-select field (priority, or a single-select custom field) by id.
+ *
+ * Single-select fields expect setValue(id: string) — a bare string option id,
+ * NOT an { id } object (objects make Jira reject the whole apply batch).
+ *
+ * @param {object} option - Resolved { id, name } option from the backend (or null).
+ * @returns {string|null} The display name applied, or null if nothing was set.
+ */
+const applySingleSelect = (api, fieldId, option, reasoning, allowDescription = true) => {
+  if (!option?.id) return null;
+  const field = api.getFieldById(fieldId);
+  if (!field) return null;
+
+  field.setValue(String(option.id));
+  // Description is isolated in its own try/catch so it can't break setValue.
+  // NOTE: on the Global Issue Create view, setDescription on *custom* select
+  // fields can make Jira reject the entire apply batch (the JS call appears to
+  // succeed, but the form shows "We encountered an error while applying UI
+  // modifications to this form."). We therefore gate description application
+  // per call — system fields (priority) keep it; custom fields opt out.
+  if (allowDescription) {
+    safeSetDescription(field, reasoning);
+  }
+  console.log(`[smart-fields] Set ${fieldId} to: ${option.name} (id: ${option.id})`);
+  return option.name;
 };
 
 /**
@@ -147,8 +255,8 @@ const showUpdatesFlag = (fields) => {
  * Applies LLM suggestions to the relevant fields on the create screen, and
  * surfaces a flag describing exactly what was changed.
  */
-const applySuggestions = (api, suggestions) => {
-  const { components, fixVersions, priority, reasoning } = suggestions;
+const applySuggestions = async (api, suggestions) => {
+  const { components, fixVersions, priority, custom, reasoning } = suggestions;
 
   if (reasoning) {
     console.log('[smart-fields] LLM reasoning:', reasoning);
@@ -158,29 +266,34 @@ const applySuggestions = (api, suggestions) => {
   // consolidated flag at the end (e.g. "Updated Priority, Fix versions.").
   const changes = [];
 
-  // --- Priority (single object value) ---
-  // `priority` is a resolved { id, name } object from the backend (or null).
-  if (priority?.id) {
-    const priorityField = api.getFieldById('priority');
-    if (priorityField) {
-      // priority expects setValue(id: string) — a bare string id, not an object.
-      priorityField.setValue(String(priority.id));
-      // Description is isolated in its own try/catch so it can't break setValue.
-      safeSetDescription(priorityField, reasoning);
-      console.log(`[smart-fields] Set priority to: ${priority.name} (id: ${priority.id})`);
-      changes.push('Priority');
-    }
+  // --- Priority (single-select) ---
+  if (applySingleSelect(api, 'priority', priority, reasoning)) {
+    changes.push('Priority');
   }
 
   // --- Components & Fix Versions (array values) ---
-  const appliedComponents = applyArrayField(api, 'components', components, reasoning);
+  const appliedComponents = await applyArrayField(api, 'components', components, reasoning);
   if (appliedComponents.length > 0) {
     changes.push('Components');
   }
 
-  const appliedFixVersions = applyArrayField(api, 'fixVersions', fixVersions, reasoning);
+  const appliedFixVersions = await applyArrayField(api, 'fixVersions', fixVersions, reasoning);
   if (appliedFixVersions.length > 0) {
     changes.push('Fix versions');
+  }
+
+  // --- Custom single-select fields (Service, Sub-system, Team) ---
+  // The backend keys these by customfield id and includes the human label,
+  // so the flag can show the real field name without a lookup table here.
+  if (custom && typeof custom === 'object') {
+    for (const fieldId of Object.keys(custom)) {
+      const option = custom[fieldId];
+      // allowDescription=false: setDescription on custom select fields can
+      // break the GIC apply batch. We still set the value (the important part).
+      if (applySingleSelect(api, fieldId, option, reasoning, false)) {
+        changes.push(option.label ?? fieldId);
+      }
+    }
   }
 
   // Surface a single flag describing all the updates we made.
@@ -259,14 +372,37 @@ onChange(
     }
     lastProcessedKey = inputKey;
 
-    // Resolve the project key via the official UIM context. This is robust
-    // and doesn't rely on parsing the URL.
+    // Resolve the project key from the LIVE form value, not view.getContext().
+    //
+    // CRITICAL: view.getContext() reflects the project that was selected when
+    // the UIM module initialised. In the Global Issue Create dialog the user
+    // can switch projects after opening it — getContext() does NOT update, so
+    // it returns a stale project. We then resolve components/versions/options
+    // against the wrong project, and Jira rejects the apply batch with
+    // "Invalid IDs provided". Reading the form's own `project` picker gives us
+    // the project that is actually selected right now.
     let projectKey = null;
     try {
-      const context = await view.getContext();
-      projectKey = context?.extension?.project?.key ?? null;
+      const projectValue = api.getFieldById('project')?.getValue();
+      // The project picker value shape is { id, key } (or similar). Prefer key.
+      projectKey = projectValue?.key ?? null;
+      if (!projectKey && projectValue?.id) {
+        // Some payloads expose only the id; pass it through — the backend
+        // accepts a project id or key for option resolution.
+        projectKey = String(projectValue.id);
+      }
     } catch (err) {
-      console.warn('[smart-fields] view.getContext() failed:', err);
+      console.warn('[smart-fields] reading project field failed:', err);
+    }
+
+    // Fallback to the static context only if the live field is unavailable.
+    if (!projectKey) {
+      try {
+        const context = await view.getContext();
+        projectKey = context?.extension?.project?.key ?? null;
+      } catch (err) {
+        console.warn('[smart-fields] view.getContext() failed:', err);
+      }
     }
 
     if (!projectKey) {
@@ -278,10 +414,25 @@ onChange(
     const suggestions = await fetchSuggestions(summary, description, projectKey);
 
     if (suggestions && Object.keys(suggestions).length > 0) {
-      applySuggestions(api, suggestions);
+      await applySuggestions(api, suggestions);
     } else {
       console.log('[smart-fields] No suggestions returned.');
     }
   },
   () => REGISTERED_FIELDS
 );
+
+// ---------------------------------------------------------------------------
+// Error handling — surfaces the precise reason Jira rejected a modification.
+// Without this, the only signal is Jira's generic banner ("We encountered an
+// error while applying UI modifications to this form."). The onError callback
+// reports per-field validation errors, multi-app conflicts, and attempts to
+// modify unregistered fields — each with the field id, type, method, and a
+// human-readable message.
+// ---------------------------------------------------------------------------
+
+onError(({ errors }) => {
+  for (const error of errors) {
+    console.error('[smart-fields][onError]', JSON.stringify(error));
+  }
+});
