@@ -280,8 +280,7 @@ const descriptionToText = (description) => {
  * `hasSummary` tells the model whether the user already wrote a summary. If not,
  * we ask it to propose a concise one derived from the description.
  */
-const buildPrompt = ({ summary, description, components, fixVersions, affectsVersions, priorities, custom, hasSummary }) => {
-  const componentNames = components.map(c => c.name);
+const buildPrompt = ({ summary, description, fixVersions, affectsVersions, priorities, custom, hasSummary }) => {
   const versionNames   = fixVersions.map(v => v.name);
   const affectsVersionNames = (affectsVersions ?? []).map(v => v.name);
   const priorityNames  = priorities.map(p => p.name);
@@ -296,7 +295,7 @@ const buildPrompt = ({ summary, description, components, fixVersions, affectsVer
   const customShape = CUSTOM_FIELDS.map(f => `  "${f.key}": "Option Name or null"`).join(',\n');
 
   // Per-field reason shape: one short sentence explaining THAT field's choice.
-  const reasonShape = ['priority', 'components', 'fixVersions', 'affectsVersions', ...CUSTOM_FIELDS.map(f => f.key)]
+  const reasonShape = ['priority', 'fixVersions', 'affectsVersions', ...CUSTOM_FIELDS.map(f => f.key)]
     .map(k => `    "${k}": "Why this value fits, specific to this field"`)
     .join(',\n');
 
@@ -322,7 +321,6 @@ ISSUE DESCRIPTION: ${description || '(none provided)'}
 AVAILABLE FIELD OPTIONS (only suggest values from these lists — if a list is
 empty, return an empty array or null for that field):
 
-Components (pick 0-3 most relevant): ${componentNames.length > 0 ? componentNames.join(', ') : 'none available'}
 Affects Versions (the version where the bug is observed; pick 0-2 most relevant): ${affectsVersionNames.length > 0 ? affectsVersionNames.join(', ') : 'none available'}
 Fix Versions (the version where the fix should land; pick 0-2 most relevant): ${versionNames.length > 0 ? versionNames.join(', ') : 'none available'}
 Priority (pick exactly 1): ${priorityNames.length > 0 ? priorityNames.join(', ') : 'none available'}
@@ -330,8 +328,7 @@ ${customLines}
 
 Respond with a JSON object in this exact shape:
 {
-${hasSummary ? '' : '  "summary": "A concise (max ~10 words) issue title derived from the description",\n'}  "components": ["Component Name"],
-  "affectsVersions": ["Version Name"],
+${hasSummary ? '' : '  "summary": "A concise (max ~10 words) issue title derived from the description",\n'}  "affectsVersions": ["Version Name"],
   "fixVersions": ["Version Name"],
   "priority": "Priority Name",
 ${customShape},
@@ -392,11 +389,11 @@ resolver.define('suggestFields', async ({ payload }) => {
   const hasSummary = !!(typeof summary === 'string' && summary.trim().length >= MIN_SUMMARY_LENGTH);
 
   // Step 1: Fetch field options from Jira (full { id, name } objects)
-  const { components, fixVersions, affectsVersions, priorities, custom } = await fetchFieldOptions(projectKey);
+  const { fixVersions, affectsVersions, priorities, custom } = await fetchFieldOptions(projectKey);
 
   // Step 2: Build the prompt and call the LLM
   const { systemPrompt, userPrompt } = buildPrompt({
-    summary, description: descriptionText, components, fixVersions, affectsVersions, priorities, custom, hasSummary
+    summary, description: descriptionText, fixVersions, affectsVersions, priorities, custom, hasSummary
   });
 
   let suggestions = {};
@@ -439,14 +436,12 @@ resolver.define('suggestFields', async ({ payload }) => {
     // user-typed text).
     summary: hasSummary ? null : (typeof suggestions.summary === 'string' ? suggestions.summary.trim() : null),
     priority: resolveOne(priorities, suggestions.priority),
-    components: resolveMany(components, suggestions.components),
     fixVersions: resolveMany(fixVersions, suggestions.fixVersions),
     affectsVersions: resolveMany(affectsVersions, suggestions.affectsVersions),
     // Per-field reasons keyed by built-in field id, so the frontend can set
     // each field's ✨ description to its own specific justification.
     reasons: {
       priority: reasons.priority,
-      components: reasons.components,
       fixVersions: reasons.fixVersions,
       affectsVersions: reasons.affectsVersions
     },

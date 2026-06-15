@@ -36,7 +36,7 @@ const CUSTOM_FIELD_IDS = [
 // projects in the GIC dialog after it opens).
 // 'summary' is registered so we can read it (to know whether the user already
 // wrote one) and set it when the LLM proposes a title.
-const REGISTERED_FIELDS = ['project', 'summary', 'priority', 'components', 'versions', 'fixVersions', ...CUSTOM_FIELD_IDS];
+const REGISTERED_FIELDS = ['project', 'summary', 'priority', 'versions', 'fixVersions', ...CUSTOM_FIELD_IDS];
 
 // Minimum summary length before we consider it "already filled in". Kept in one
 // place so it doesn't drift between client and server checks.
@@ -258,6 +258,22 @@ const applySingleSelect = (api, fieldId, option, reasoning, allowDescription = t
 const nextFlagId = () => `smart-fields-${Date.now()}`;
 
 /**
+ * Shows a transient "analysing" flag while we wait on the LLM resolver.
+ * The round-trip can take a few seconds, so this reassures the user that
+ * something is happening rather than the form feeling frozen. It auto-dismisses
+ * (and is also superseded by the success flag, which uses a different id).
+ */
+const showAnalysingFlag = () => {
+  showFlag({
+    id: nextFlagId(),
+    title: 'Smart Fields is analysing your issue…',
+    type: 'info',
+    description: 'Reading your description to suggest fields.',
+    isAutoDismiss: true,
+  });
+};
+
+/**
  * Shows a Forge flag listing which fields Smart Fields updated.
  * A single consolidated flag is friendlier than one flag per field (flags
  * stack in the same group and would otherwise pile up).
@@ -286,7 +302,7 @@ const showUpdatesFlag = (fields) => {
  * surfaces a flag describing exactly what was changed.
  */
 const applySuggestions = async (api, suggestions) => {
-  const { summary, components, affectsVersions, fixVersions, priority, custom, reasoning, reasons } = suggestions;
+  const { summary, affectsVersions, fixVersions, priority, custom, reasoning, reasons } = suggestions;
 
   if (reasoning) {
     console.log('[smart-fields] LLM reasoning:', reasoning);
@@ -319,11 +335,11 @@ const applySuggestions = async (api, suggestions) => {
     changes.push('Priority');
   }
 
-  // --- Components & Fix Versions (array values) ---
-  const appliedComponents = await applyArrayField(api, 'components', components, reasonFor('components'));
-  if (appliedComponents.length > 0) {
-    changes.push('Components');
-  }
+  // --- Affects / Fix Versions (array values) ---
+  // NOTE: Components is intentionally NOT applied. The built-in Components field
+  // is removed from the create screen for this project; Service & Sub-system
+  // custom fields capture that information more precisely. (Leaving it in would
+  // trigger APPLY_CHANGES_FOR_UNREGISTERED_FIELD errors via onError.)
 
   // Affects Version/s — the built-in 'versions' field (where the bug is seen).
   const appliedAffectsVersions = await applyArrayField(api, 'versions', affectsVersions, reasonFor('affectsVersions'));
@@ -472,6 +488,8 @@ onChange(
     }
 
     console.log(`[smart-fields] Fetching suggestions for project "${projectKey}"...`);
+    // Reassure the user before the (potentially multi-second) LLM round-trip.
+    showAnalysingFlag();
     const suggestions = await fetchSuggestions(summary, description, projectKey);
 
     if (suggestions && Object.keys(suggestions).length > 0) {
