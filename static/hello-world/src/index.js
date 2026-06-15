@@ -34,11 +34,18 @@ const CUSTOM_FIELD_IDS = [
 // 'project' is included so we can read the currently-selected project via
 // getFieldById('project').getValue() inside onChange (the user can switch
 // projects in the GIC dialog after it opens).
-const REGISTERED_FIELDS = ['project', 'priority', 'components', 'fixVersions', ...CUSTOM_FIELD_IDS];
+// 'summary' is registered so we can read it (to know whether the user already
+// wrote one) and set it when the LLM proposes a title.
+const REGISTERED_FIELDS = ['project', 'summary', 'priority', 'components', 'versions', 'fixVersions', ...CUSTOM_FIELD_IDS];
 
-// Minimum summary length before we bother calling the LLM. Kept in one place
-// so it doesn't drift between client and server checks.
+// Minimum summary length before we consider it "already filled in". Kept in one
+// place so it doesn't drift between client and server checks.
 const MIN_SUMMARY_LENGTH = 5;
+
+// Minimum description length before we trigger suggestions. The description is
+// the trigger field now — we wait until the user has actually written something
+// (often a stack trace) before calling the LLM. Kept in sync with the backend.
+const MIN_DESCRIPTION_LENGTH = 10;
 
 // Debounce window (ms) between LLM calls. Prevents a storm of requests when
 // the user is rapidly editing summary/description.
@@ -47,6 +54,29 @@ const DEBOUNCE_MS = 800;
 // Prefix on every AI-set field description, so it's visually clear the value
 // was populated by Smart Fields rather than typed by the user.
 const AI_PREFIX = '✨ ';
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns the trimmed plain-text length of a field value that may be a plain
+ * string OR an ADF document (the description field uses either, depending on
+ * the renderer). Used only to decide whether enough has been typed to act on.
+ */
+const textLength = (value) => {
+  if (!value) return 0;
+  if (typeof value === 'string') return value.trim().length;
+  // ADF doc — recursively sum text node lengths.
+  let len = 0;
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (typeof node.text === 'string') len += node.text.trim().length;
+    if (Array.isArray(node.content)) node.content.forEach(walk);
+  };
+  walk(value);
+  return len;
+};
 
 // ---------------------------------------------------------------------------
 // Backend bridge — calls the Forge resolver
@@ -256,7 +286,7 @@ const showUpdatesFlag = (fields) => {
  * surfaces a flag describing exactly what was changed.
  */
 const applySuggestions = async (api, suggestions) => {
-  const { components, fixVersions, priority, custom, reasoning, reasons } = suggestions;
+  const { summary, components, affectsVersions, fixVersions, priority, custom, reasoning, reasons } = suggestions;
 
   if (reasoning) {
     console.log('[smart-fields] LLM reasoning:', reasoning);
@@ -270,6 +300,20 @@ const applySuggestions = async (api, suggestions) => {
   // consolidated flag at the end (e.g. "Updated Priority, Fix versions.").
   const changes = [];
 
+  // --- Summary (single-line text) ---
+  // The backend only returns a `summary` when the user hadn't written one. Even
+  // so, we double-check the live value here and NEVER overwrite user-typed text.
+  if (typeof summary === 'string' && summary.trim()) {
+    const summaryField = api.getFieldById('summary');
+    const current = summaryField?.getValue?.() ?? '';
+    if (summaryField && (!current || !String(current).trim())) {
+      summaryField.setValue(summary.trim());
+      safeSetDescription(summaryField, reasonFor('summary'));
+      console.log('[smart-fields] Set summary to:', summary.trim());
+      changes.push('Summary');
+    }
+  }
+
   // --- Priority (single-select) ---
   if (applySingleSelect(api, 'priority', priority, reasonFor('priority'))) {
     changes.push('Priority');
@@ -279,6 +323,12 @@ const applySuggestions = async (api, suggestions) => {
   const appliedComponents = await applyArrayField(api, 'components', components, reasonFor('components'));
   if (appliedComponents.length > 0) {
     changes.push('Components');
+  }
+
+  // Affects Version/s — the built-in 'versions' field (where the bug is seen).
+  const appliedAffectsVersions = await applyArrayField(api, 'versions', affectsVersions, reasonFor('affectsVersions'));
+  if (appliedAffectsVersions.length > 0) {
+    changes.push('Affects versions');
   }
 
   const appliedFixVersions = await applyArrayField(api, 'fixVersions', fixVersions, reasonFor('fixVersions'));
@@ -349,24 +399,28 @@ onChange(
   async ({ api, change }) => {
     const changedFieldId = change.current.getId();
 
-    // Only react to summary/description edits — ignore other field changes
-    // (including the priority/components/fixVersions we modify ourselves,
-    // which would otherwise cause an infinite loop).
-    if (changedFieldId !== 'summary' && changedFieldId !== 'description') {
+    // The DESCRIPTION is the trigger: only react to description edits. We ignore
+    // summary edits (and the fields we set ourselves, which would otherwise
+    // cause an infinite loop). The user fills in the description — often with a
+    // stack trace — and we suggest everything (including a summary) from that.
+    if (changedFieldId !== 'description') {
       return;
     }
 
     const summary = api.getFieldById('summary')?.getValue() ?? '';
     const description = api.getFieldById('description')?.getValue() ?? '';
 
-    if (!summary || summary.trim().length < MIN_SUMMARY_LENGTH) {
-      console.log('[smart-fields] Summary too short, skipping suggestions.');
+    // The description field may be a plain string OR an ADF doc. Flatten to text
+    // just to measure whether the user has written enough to act on.
+    const descriptionText = textLength(description);
+    if (descriptionText < MIN_DESCRIPTION_LENGTH) {
+      console.log('[smart-fields] Description too short, skipping suggestions.');
       return;
     }
 
     // Suppress duplicate runs when the value hasn't actually changed since
     // we last processed it (e.g. blur events without edits).
-    const inputKey = `${summary}\u0000${description}`;
+    const inputKey = `${summary}\u0000${JSON.stringify(description)}`;
     if (inputKey === lastProcessedKey) {
       return;
     }

@@ -18,6 +18,11 @@ const resolver = new Resolver();
 // Kept in sync with the same constant in the frontend client.
 const MIN_SUMMARY_LENGTH = 5;
 
+// Minimum description length before we trigger suggestions. The description is
+// the trigger field — we wait for the user to actually write something (e.g. a
+// stack trace) before calling the LLM. Kept in sync with the frontend.
+const MIN_DESCRIPTION_LENGTH = 10;
+
 // Forge LLM model to use. Haiku is fast and cheap — perfect for inline UX.
 // Swap to 'claude-sonnet-4-5-20250929' for better quality at higher cost.
 const LLM_MODEL = 'claude-haiku-4-5-20251001';
@@ -178,7 +183,8 @@ const fetchCreateMetaOptions = async (projectKey) => {
     // 2. For each issue type, pull its create fields and collect the
     //    components / fixVersions allowedValues.
     const allComponents = [];
-    const allVersions = [];
+    const allVersions = [];      // fixVersions (Fix Version/s)
+    const allAffectsVersions = []; // versions (Affects Version/s)
     await Promise.all(issueTypes.map(async (it) => {
       const fRes = await api.asUser().requestJira(
         route`/rest/api/3/issue/createmeta/${projectKey}/issuetypes/${it.id}`,
@@ -193,14 +199,21 @@ const fetchCreateMetaOptions = async (projectKey) => {
           for (const a of (f.allowedValues ?? [])) allComponents.push({ id: a.id, name: a.name });
         } else if (fid === 'fixVersions') {
           for (const a of (f.allowedValues ?? [])) allVersions.push({ id: a.id, name: a.name });
+        } else if (fid === 'versions') {
+          // 'versions' is the built-in Affects Version/s field.
+          for (const a of (f.allowedValues ?? [])) allAffectsVersions.push({ id: a.id, name: a.name });
         }
       }
     }));
 
-    return { components: dedupe(allComponents), versions: dedupe(allVersions) };
+    return {
+      components: dedupe(allComponents),
+      versions: dedupe(allVersions),
+      affectsVersions: dedupe(allAffectsVersions)
+    };
   } catch (err) {
     console.error('[smart-fields] createmeta options fetch failed:', err?.message ?? err);
-    return { components: [], versions: [] };
+    return { components: [], versions: [], affectsVersions: [] };
   }
 };
 
@@ -215,7 +228,8 @@ const fetchFieldOptions = async (projectKey) => {
 
   // Components & versions come from createmeta (the ids the create form accepts).
   const components = metaOptions.components;
-  const versions   = metaOptions.versions;
+  const versions   = metaOptions.versions;        // Fix Version/s
+  const affectsVersions = metaOptions.affectsVersions; // Affects Version/s
   const priorities = prioritiesRes.ok ? await prioritiesRes.json() : [];
 
   // Fetch single-select custom field options in parallel, keyed by field key.
@@ -232,6 +246,7 @@ const fetchFieldOptions = async (projectKey) => {
     components: components.map(c => ({ id: c.id, name: c.name })),
     // createmeta already excludes archived/released-as-unavailable versions.
     fixVersions: versions.map(v => ({ id: v.id, name: v.name })),
+    affectsVersions: affectsVersions.map(v => ({ id: v.id, name: v.name })),
     priorities: priorities.map(p => ({ id: p.id, name: p.name })),
     // Custom single-select fields: { service: [{id,name}], subsystem: [...], team: [...] }
     custom
@@ -239,11 +254,36 @@ const fetchFieldOptions = async (projectKey) => {
 };
 
 /**
- * Builds the LLM prompt. Kept as a pure function for testability.
+ * Flattens a description value to plain text for the prompt.
+ *
+ * On the Global Issue Create screen the description field can be a plain string
+ * (default renderer) OR an ADF document (rich-text renderer). We only need the
+ * text content for the LLM, so recursively collect every node's `text`.
  */
-const buildPrompt = ({ summary, description, components, fixVersions, priorities, custom }) => {
+const descriptionToText = (description) => {
+  if (!description) return '';
+  if (typeof description === 'string') return description.trim();
+  // ADF document: { version, type: 'doc', content: [...] }
+  const parts = [];
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (typeof node.text === 'string') parts.push(node.text);
+    if (Array.isArray(node.content)) node.content.forEach(walk);
+  };
+  walk(description);
+  return parts.join('\n').trim();
+};
+
+/**
+ * Builds the LLM prompt. Kept as a pure function for testability.
+ *
+ * `hasSummary` tells the model whether the user already wrote a summary. If not,
+ * we ask it to propose a concise one derived from the description.
+ */
+const buildPrompt = ({ summary, description, components, fixVersions, affectsVersions, priorities, custom, hasSummary }) => {
   const componentNames = components.map(c => c.name);
   const versionNames   = fixVersions.map(v => v.name);
+  const affectsVersionNames = (affectsVersions ?? []).map(v => v.name);
   const priorityNames  = priorities.map(p => p.name);
 
   // Render each custom single-select field's allowed values as its own line.
@@ -256,7 +296,7 @@ const buildPrompt = ({ summary, description, components, fixVersions, priorities
   const customShape = CUSTOM_FIELDS.map(f => `  "${f.key}": "Option Name or null"`).join(',\n');
 
   // Per-field reason shape: one short sentence explaining THAT field's choice.
-  const reasonShape = ['priority', 'components', 'fixVersions', ...CUSTOM_FIELDS.map(f => f.key)]
+  const reasonShape = ['priority', 'components', 'fixVersions', 'affectsVersions', ...CUSTOM_FIELDS.map(f => f.key)]
     .map(k => `    "${k}": "Why this value fits, specific to this field"`)
     .join(',\n');
 
@@ -276,20 +316,22 @@ include markdown code fences or any explanation outside the JSON.`;
   const userPrompt = `Based on the following issue details, suggest the most
 appropriate values for the available Jira fields listed below.
 
-ISSUE SUMMARY: ${summary}
+ISSUE SUMMARY: ${hasSummary ? summary : '(none provided — please propose one from the description)'}
 ISSUE DESCRIPTION: ${description || '(none provided)'}
 
 AVAILABLE FIELD OPTIONS (only suggest values from these lists — if a list is
 empty, return an empty array or null for that field):
 
 Components (pick 0-3 most relevant): ${componentNames.length > 0 ? componentNames.join(', ') : 'none available'}
-Fix Versions (pick 0-2 most relevant): ${versionNames.length > 0 ? versionNames.join(', ') : 'none available'}
+Affects Versions (the version where the bug is observed; pick 0-2 most relevant): ${affectsVersionNames.length > 0 ? affectsVersionNames.join(', ') : 'none available'}
+Fix Versions (the version where the fix should land; pick 0-2 most relevant): ${versionNames.length > 0 ? versionNames.join(', ') : 'none available'}
 Priority (pick exactly 1): ${priorityNames.length > 0 ? priorityNames.join(', ') : 'none available'}
 ${customLines}
 
 Respond with a JSON object in this exact shape:
 {
-  "components": ["Component Name"],
+${hasSummary ? '' : '  "summary": "A concise (max ~10 words) issue title derived from the description",\n'}  "components": ["Component Name"],
+  "affectsVersions": ["Version Name"],
   "fixVersions": ["Version Name"],
   "priority": "Priority Name",
 ${customShape},
@@ -328,7 +370,16 @@ resolver.define('suggestFields', async ({ payload }) => {
 
   // Defensive validation — the frontend already checks these, but a bad
   // caller (or future change) shouldn't slip through.
-  if (!summary || summary.trim().length < MIN_SUMMARY_LENGTH) {
+  //
+  // The DESCRIPTION is the trigger now: we only suggest once the user has
+  // written a description (which often carries the stack trace). The summary
+  // is optional — if it's empty we ask the LLM to propose one.
+  //
+  // NOTE: `description` may be a plain string OR an ADF document, so we MUST
+  // flatten it to text BEFORE measuring/length-checking it (calling .trim() on
+  // an ADF object throws "description.trim is not a function").
+  const descriptionText = descriptionToText(description);
+  if (descriptionText.length < MIN_DESCRIPTION_LENGTH) {
     return { suggestions: {} };
   }
   if (!projectKey) {
@@ -336,12 +387,16 @@ resolver.define('suggestFields', async ({ payload }) => {
     return { suggestions: {}, error: 'Missing projectKey' };
   }
 
+  // Decide whether the user already supplied a usable summary. Summary is always
+  // a plain string, but guard the type anyway.
+  const hasSummary = !!(typeof summary === 'string' && summary.trim().length >= MIN_SUMMARY_LENGTH);
+
   // Step 1: Fetch field options from Jira (full { id, name } objects)
-  const { components, fixVersions, priorities, custom } = await fetchFieldOptions(projectKey);
+  const { components, fixVersions, affectsVersions, priorities, custom } = await fetchFieldOptions(projectKey);
 
   // Step 2: Build the prompt and call the LLM
   const { systemPrompt, userPrompt } = buildPrompt({
-    summary, description, components, fixVersions, priorities, custom
+    summary, description: descriptionText, components, fixVersions, affectsVersions, priorities, custom, hasSummary
   });
 
   let suggestions = {};
@@ -379,15 +434,21 @@ resolver.define('suggestFields', async ({ payload }) => {
     : {};
 
   const resolved = {
+    // Only surface a suggested summary when the user hasn't written one. The
+    // frontend sets it only if the summary field is still empty (never clobbers
+    // user-typed text).
+    summary: hasSummary ? null : (typeof suggestions.summary === 'string' ? suggestions.summary.trim() : null),
     priority: resolveOne(priorities, suggestions.priority),
     components: resolveMany(components, suggestions.components),
     fixVersions: resolveMany(fixVersions, suggestions.fixVersions),
+    affectsVersions: resolveMany(affectsVersions, suggestions.affectsVersions),
     // Per-field reasons keyed by built-in field id, so the frontend can set
     // each field's ✨ description to its own specific justification.
     reasons: {
       priority: reasons.priority,
       components: reasons.components,
-      fixVersions: reasons.fixVersions
+      fixVersions: reasons.fixVersions,
+      affectsVersions: reasons.affectsVersions
     },
     // Overall one-liner kept for the console log / fallback.
     reasoning: suggestions.reasoning
