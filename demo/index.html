@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Project Nova — Storefront</title>
+  <!--
+    Keynote demo prop for the Smart Fields UIM app.
+
+    A self-contained, dependency-free static storefront. Clicking "Checkout"
+    simulates a payment-gateway failure and renders a realistic Node.js-style
+    stack trace, which you can copy into a Jira issue's Description field to
+    demo Smart Fields' AI triage.
+
+    The stack trace is intentionally crafted so the LLM lands on:
+      - Service       = Payments
+      - Sub-system    = Payment Gateway
+      - Team          = Payments Platform
+      - Affects ver.  = 2.4.1   (nova-payments-service:2.4.1)
+      - Priority      = Critical
+    Open this file directly in a browser (no server needed).
+  -->
+  <style>
+    :root {
+      --nova-ink: #172b4d;
+      --nova-subtle: #44546f;
+      --nova-border: #dfe1e6;
+      --nova-bg: #f4f5f7;
+      --nova-accent: #0c66e4;
+      --nova-accent-hover: #0055cc;
+      --nova-danger: #ae2a19;
+      --nova-danger-bg: #ffeceb;
+      --nova-danger-border: #ffd5d2;
+      --radius: 8px;
+      --shadow: 0 1px 2px rgba(9, 30, 66, 0.12), 0 0 1px rgba(9, 30, 66, 0.16);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+        Helvetica, Arial, sans-serif;
+      color: var(--nova-ink);
+      background: var(--nova-bg);
+      line-height: 1.5;
+    }
+
+    header.site {
+      background: #fff;
+      border-bottom: 1px solid var(--nova-border);
+      padding: 16px 24px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+
+    .logo {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #0c66e4, #8270db);
+      color: #fff;
+      font-weight: 700;
+      font-size: 18px;
+    }
+
+    .brand { font-size: 18px; font-weight: 600; letter-spacing: -0.2px; }
+    .brand small { color: var(--nova-subtle); font-weight: 400; }
+
+    .cart-pill {
+      margin-left: auto;
+      background: var(--nova-bg);
+      border: 1px solid var(--nova-border);
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    main {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 28px 24px 64px;
+      display: grid;
+      grid-template-columns: 1fr 340px;
+      gap: 28px;
+    }
+
+    h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.3px; }
+    .lede { color: var(--nova-subtle); margin: 0 0 20px; }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 16px;
+    }
+
+    .card {
+      background: #fff;
+      border: 1px solid var(--nova-border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .thumb {
+      aspect-ratio: 16 / 10;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 44px;
+      background: var(--nova-bg);
+    }
+
+    .card .body { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+    .card .name { font-weight: 600; }
+    .card .price { color: var(--nova-subtle); font-variant-numeric: tabular-nums; }
+
+    button {
+      font: inherit;
+      cursor: pointer;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      padding: 8px 14px;
+      font-weight: 600;
+      transition: background 0.12s ease;
+    }
+    button.add {
+      margin-top: auto;
+      background: var(--nova-bg);
+      border-color: var(--nova-border);
+      color: var(--nova-ink);
+    }
+    button.add:hover { background: #ebecf0; }
+
+    aside.cart {
+      background: #fff;
+      border: 1px solid var(--nova-border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 18px;
+      align-self: start;
+      position: sticky;
+      top: 88px;
+    }
+    aside.cart h2 { font-size: 16px; margin: 0 0 12px; }
+
+    .line {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 0;
+      border-bottom: 1px dashed var(--nova-border);
+      font-size: 14px;
+    }
+    .line .qty { color: var(--nova-subtle); }
+    .totals { margin-top: 12px; font-size: 15px; }
+    .totals .row { display: flex; justify-content: space-between; padding: 4px 0; }
+    .totals .grand { font-weight: 700; font-size: 17px; border-top: 1px solid var(--nova-border); margin-top: 6px; padding-top: 10px; }
+
+    button.checkout {
+      width: 100%;
+      margin-top: 16px;
+      background: var(--nova-accent);
+      color: #fff;
+      padding: 12px;
+      font-size: 15px;
+    }
+    button.checkout:hover { background: var(--nova-accent-hover); }
+    button.checkout:disabled { opacity: 0.6; cursor: progress; }
+
+    .empty { color: var(--nova-subtle); font-size: 14px; padding: 8px 0 4px; }
+
+    /* Error / stack-trace panel */
+    .crash {
+      grid-column: 1 / -1;
+      margin-top: 4px;
+      background: var(--nova-danger-bg);
+      border: 1px solid var(--nova-danger-border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      display: none;
+    }
+    .crash.show { display: block; }
+    .crash .head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--nova-danger-border);
+    }
+    .crash .head .dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: var(--nova-danger);
+    }
+    .crash .head strong { color: var(--nova-danger); }
+    .crash .head .status { margin-left: auto; font-size: 13px; color: var(--nova-danger); font-variant-numeric: tabular-nums; }
+
+    .crash pre {
+      margin: 0;
+      padding: 16px;
+      overflow-x: auto;
+      font-family: "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: #2c0f0b;
+      background: #fff5f4;
+      white-space: pre;
+    }
+    @media (max-width: 860px) {
+      main { grid-template-columns: 1fr; }
+      aside.cart { position: static; }
+    }
+  </style>
+</head>
+<body>
+  <header class="site">
+    <span class="logo">N</span>
+    <span class="brand">Nova Store <small>· demo</small></span>
+    <span class="cart-pill" id="cartPill">🛒 0 items</span>
+  </header>
+
+  <main>
+    <div>
+      <h1>Trending today</h1>
+      <p class="lede">Free shipping on orders over $50 · 30-day returns</p>
+      <div class="grid" id="catalog"></div>
+    </div>
+
+    <aside class="cart">
+      <h2>Your cart</h2>
+      <div id="cartLines"><p class="empty">Your cart is empty.</p></div>
+      <div class="totals" id="totals" style="display:none">
+        <div class="row"><span>Subtotal</span><span id="subtotal">$0.00</span></div>
+        <div class="row"><span>Tax (10%)</span><span id="tax">$0.00</span></div>
+        <div class="row grand"><span>Total</span><span id="grand">$0.00</span></div>
+      </div>
+      <button class="checkout" id="checkoutBtn" disabled>Checkout</button>
+    </aside>
+
+    <section class="crash" id="crash" aria-live="polite">
+      <div class="head">
+        <span class="dot"></span>
+        <strong>Checkout failed — unhandled exception</strong>
+        <span class="status">HTTP 504 · Gateway Timeout</span>
+      </div>
+      <pre id="trace"></pre>
+    </section>
+  </main>
+
+  <script>
+    // ---- Catalog ---------------------------------------------------------
+    const PRODUCTS = [
+      { id: 'sku-101', name: 'Aurora Wireless Headphones', price: 149.0, emoji: '🎧' },
+      { id: 'sku-102', name: 'Nebula Mechanical Keyboard', price: 89.0,  emoji: '⌨️' },
+      { id: 'sku-103', name: 'Comet 4K Webcam',            price: 59.0,  emoji: '📷' },
+      { id: 'sku-104', name: 'Pulsar Smart Mug',           price: 39.0,  emoji: '☕' },
+    ];
+
+    const cart = new Map(); // id -> qty
+
+    const fmt = (n) => '$' + n.toFixed(2);
+
+    function renderCatalog() {
+      const el = document.getElementById('catalog');
+      el.innerHTML = PRODUCTS.map((p) => `
+        <div class="card">
+          <div class="thumb">${p.emoji}</div>
+          <div class="body">
+            <span class="name">${p.name}</span>
+            <span class="price">${fmt(p.price)}</span>
+            <button class="add" data-id="${p.id}">Add to cart</button>
+          </div>
+        </div>
+      `).join('');
+      el.querySelectorAll('button.add').forEach((b) =>
+        b.addEventListener('click', () => addToCart(b.dataset.id))
+      );
+    }
+
+    function addToCart(id) {
+      cart.set(id, (cart.get(id) || 0) + 1);
+      renderCart();
+    }
+
+    function renderCart() {
+      const lines = document.getElementById('cartLines');
+      const totalsEl = document.getElementById('totals');
+      const pill = document.getElementById('cartPill');
+      const checkoutBtn = document.getElementById('checkoutBtn');
+
+      const entries = [...cart.entries()];
+      const count = entries.reduce((s, [, q]) => s + q, 0);
+      pill.textContent = `🛒 ${count} item${count === 1 ? '' : 's'}`;
+
+      if (entries.length === 0) {
+        lines.innerHTML = '<p class="empty">Your cart is empty.</p>';
+        totalsEl.style.display = 'none';
+        checkoutBtn.disabled = true;
+        return;
+      }
+
+      lines.innerHTML = entries.map(([id, qty]) => {
+        const p = PRODUCTS.find((x) => x.id === id);
+        return `<div class="line"><span>${p.name} <span class="qty">×${qty}</span></span><span>${fmt(p.price * qty)}</span></div>`;
+      }).join('');
+
+      const subtotal = entries.reduce((s, [id, q]) => {
+        return s + PRODUCTS.find((x) => x.id === id).price * q;
+      }, 0);
+      const tax = subtotal * 0.1;
+      document.getElementById('subtotal').textContent = fmt(subtotal);
+      document.getElementById('tax').textContent = fmt(tax);
+      document.getElementById('grand').textContent = fmt(subtotal + tax);
+      totalsEl.style.display = 'block';
+      checkoutBtn.disabled = false;
+    }
+
+    // ---- Fake checkout that "crashes" -----------------------------------
+    function buildStackTrace() {
+      // A realistic Node.js / Express stack trace pointing squarely at the
+      // Payments service → Payment Gateway subsystem, owned by Payments
+      // Platform, in build 2.4.1. Timestamp + ids are randomised per click so
+      // it looks live on stage.
+      const ts = new Date().toISOString();
+      const txn = 'txn_' + Math.random().toString(36).slice(2, 12);
+      const reqId = Math.random().toString(36).slice(2, 10);
+      return `${ts} ERROR [nova-payments-service@2.4.1] reqId=${reqId} Checkout failed for ${txn}
+GatewayTimeoutException: Upstream acquirer did not respond within 30000ms
+    at PaymentGatewayClient.submit (/srv/nova-payments-service/src/gateway/PaymentGatewayClient.js:142:11)
+    at async ChargeProcessor.authorize (/srv/nova-payments-service/src/charges/ChargeProcessor.js:88:20)
+    at async CheckoutController.completeCheckout (/srv/nova-payments-service/src/checkout/CheckoutController.js:54:5)
+    at async /srv/nova-payments-service/node_modules/express/lib/router/route.js:149:13
+  Caused by: SocketTimeoutException: connect ETIMEDOUT 10.4.12.9:443 (acquirer-prod.payments.internal)
+    at TLSSocket.onTimeout (/srv/nova-payments-service/src/gateway/http/PooledHttpsAgent.js:211:19)
+    at listOnTimeout (node:internal/timers:573:17)
+    at processTimers (node:internal/timers:514:7)
+  context: { service: 'payments', subsystem: 'payment-gateway', team: 'payments-platform',
+             build: '2.4.1', region: 'aws-us-west-2', merchantId: 'm_482193' }`;
+    }
+
+    function checkout() {
+      const btn = document.getElementById('checkoutBtn');
+      const crash = document.getElementById('crash');
+      const trace = document.getElementById('trace');
+
+      btn.disabled = true;
+      btn.textContent = 'Processing…';
+
+      // Brief delay so it feels like a real network round-trip before failing.
+      setTimeout(() => {
+        trace.textContent = buildStackTrace();
+        crash.classList.add('show');
+        crash.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        btn.disabled = false;
+        btn.textContent = 'Checkout';
+      }, 650);
+    }
+
+    document.getElementById('checkoutBtn').addEventListener('click', checkout);
+
+    renderCatalog();
+    renderCart();
+  </script>
+</body>
+</html>
