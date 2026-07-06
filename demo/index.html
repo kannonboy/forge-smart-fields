@@ -251,7 +251,7 @@
       <div class="head">
         <span class="dot"></span>
         <strong>Checkout failed — unhandled exception</strong>
-        <span class="status">HTTP 504 · Gateway Timeout</span>
+        <span class="status">HTTP 502 · Bad Gateway</span>
       </div>
       <pre id="trace"></pre>
     </section>
@@ -335,17 +335,17 @@
       const txn = 'txn_' + Math.random().toString(36).slice(2, 12);
       const reqId = Math.random().toString(36).slice(2, 10);
       return `${ts} ERROR [nova-payments-service@2.4.1] reqId=${reqId} Checkout failed for ${txn}
-GatewayTimeoutException: Upstream acquirer did not respond within 30000ms
+PaymentGatewayError: Failed to connect to upstream acquirer
     at PaymentGatewayClient.submit (/srv/nova-payments-service/src/gateway/PaymentGatewayClient.js:142:11)
     at async ChargeProcessor.authorize (/srv/nova-payments-service/src/charges/ChargeProcessor.js:88:20)
     at async CheckoutController.completeCheckout (/srv/nova-payments-service/src/checkout/CheckoutController.js:54:5)
     at async /srv/nova-payments-service/node_modules/express/lib/router/route.js:149:13
-  Caused by: SocketTimeoutException: connect ETIMEDOUT 10.4.12.9:443 (acquirer-prod.payments.internal)
-    at TLSSocket.onTimeout (/srv/nova-payments-service/src/gateway/http/PooledHttpsAgent.js:211:19)
-    at listOnTimeout (node:internal/timers:573:17)
-    at processTimers (node:internal/timers:514:7)
-  context: { service: 'payments', subsystem: 'payment-gateway', team: 'payments-platform',
-             build: '2.4.1', region: 'aws-us-west-2', merchantId: 'm_482193' }`;
+  Caused by: Error: connect ECONNREFUSED 10.4.12.9:443 (acquirer-prod.payments.internal)
+    at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1607:16)
+    at PooledHttpsAgent.createConnection (/srv/nova-payments-service/src/gateway/http/PooledHttpsAgent.js:118:24) {
+      errno: -111, code: 'ECONNREFUSED', syscall: 'connect', address: '10.4.12.9', port: 443
+    }
+  context: { build: '2.4.1', region: 'aws-us-west-2', merchantId: 'm_482193' }`;
     }
 
     function checkout() {
@@ -356,14 +356,15 @@ GatewayTimeoutException: Upstream acquirer did not respond within 30000ms
       btn.disabled = true;
       btn.textContent = 'Processing…';
 
-      // Brief delay so it feels like a real network round-trip before failing.
+      // Short, snappy delay — an upstream connection refusal fails almost
+      // immediately (no 30s timeout), so keep this brief and believable.
       setTimeout(() => {
         trace.textContent = buildStackTrace();
         crash.classList.add('show');
         crash.scrollIntoView({ behavior: 'smooth', block: 'start' });
         btn.disabled = false;
         btn.textContent = 'Checkout';
-      }, 650);
+      }, 280);
     }
 
     document.getElementById('checkoutBtn').addEventListener('click', checkout);
