@@ -2,7 +2,7 @@
   "name": "jira-ui-modifications-custom-ui",
   "version": "1.1.33",
   "main": "index.js",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "private": true,
   "devDependencies": {
     "eslint": "^8.56.0",
