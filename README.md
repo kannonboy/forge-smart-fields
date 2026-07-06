@@ -74,6 +74,8 @@ The custom fields the app suggests values for are configured in two places and m
 
 To use the app on your own Jira site, update the `customfield_XXXXX` ids in both arrays to match the single-select custom fields configured on your site. The LLM model can be changed via the `LLM_MODEL` constant in `src/index.js`.
 
+> **Note:** In this version, the set of fields the app suggests values for is **hardcoded** and must be kept in sync manually across the backend and frontend (as described above). The intent is to build a future version that **dynamically adapts to the field scheme** of the project and issue type being created — discovering available fields at runtime rather than relying on hardcoded ids — so no per-site configuration is required.
+
 ## Usage
 
 1. Install the app on your Jira site (see [Quick start](#quick-start)). The UI modification registers automatically at install time.
