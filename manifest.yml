@@ -1,12 +1,12 @@
 modules:
   jira:uiModifications:
-    - key: forge-smart-fields-hello-world-ui-modifications
+    - key: forge-smart-fields-ui-modifications
       title: forge-smart-fields
       resource: uiModificationsMain
       resolver:
         function: resolver
   trigger:
-    - key: forge-smart-fields-hello-world-ui-modifications-install
+    - key: forge-smart-fields-ui-modifications-install
       function: main
       events:
         - avi:forge:installed:app
@@ -27,7 +27,7 @@ resources:
   - key: uiModificationsMain
     # esbuild outputs a single bundled JS file at build/index.js. UIM does NOT
     # render HTML — Jira injects this JS directly into the create dialog.
-    path: static/hello-world/build
+    path: static/frontend/build
 permissions:
   scopes:
     # Required to register the UI modification context at install time.

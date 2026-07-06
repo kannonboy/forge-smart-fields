@@ -34,7 +34,7 @@ npm install
 Install and build the UI Modifications client bundle:
 
 ```sh
-cd static/hello-world
+cd static/frontend
 npm install
 npm run build
 cd ../..
@@ -70,7 +70,7 @@ forge tunnel
 The custom fields the app suggests values for are configured in two places and must be kept in sync:
 
 - **Backend** — the `CUSTOM_FIELDS` array in [`src/index.js`](src/index.js).
-- **Frontend** — the `CUSTOM_FIELD_IDS` array in [`static/hello-world/src/index.js`](static/hello-world/src/index.js).
+- **Frontend** — the `CUSTOM_FIELD_IDS` array in [`static/frontend/src/index.js`](static/frontend/src/index.js).
 
 To use the app on your own Jira site, update the `customfield_XXXXX` ids in both arrays to match the single-select custom fields configured on your site. The LLM model can be changed via the `LLM_MODEL` constant in `src/index.js`.
 
@@ -90,7 +90,7 @@ A self-contained demo storefront that generates a realistic stack trace to trigg
 ├── src/
 │   └── index.js                 # Backend: LLM resolver + install-time UIM registration
 ├── static/
-│   └── hello-world/             # UI Modifications client bundle (esbuild)
+│   └── frontend/               # UI Modifications client bundle (esbuild)
 │       ├── src/index.js         # Frontend: applies suggestions to the create form
 │       └── public/index.html
 ├── demo/                        # Optional standalone demo prop
